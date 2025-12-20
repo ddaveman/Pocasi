@@ -1,14 +1,19 @@
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, Response, JSONResponse
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
+from collections import defaultdict
 import math
 
 app = FastAPI(title="Pocasi")
 
 DATA = []
+TZ = ZoneInfo("Europe/Prague")
 
 SENSITIVE_KEYS = {"PASSKEY"}  # nikdy nezobrazovat / neukládat klíče
 
+
+# ---------- helpers ----------
 def f_to_c(f: float) -> float:
     return (f - 32.0) * 5.0 / 9.0
 
@@ -22,7 +27,7 @@ def inch_to_mm(inch: float) -> float:
     return inch * 25.4
 
 def deg_to_cardinal(deg: float) -> str:
-    dirs = ["N","NE","E","SE","S","SW","W","NW"]
+    dirs = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
     ix = int((deg + 22.5) // 45) % 8
     return dirs[ix]
 
@@ -46,6 +51,8 @@ def store(d: dict):
 def latest_raw():
     return DATA[-1] if DATA else {}
 
+
+# ---------- ingest endpoints ----------
 @app.get("/ping")
 def ping():
     return {"ok": True}
@@ -77,6 +84,8 @@ async def ecowitt_b(request: Request):
     store(dict(await request.form()))
     return {"ok": True}
 
+
+# ---------- API ----------
 @app.get("/api/latest")
 def api_latest():
     return latest_raw()
@@ -84,6 +93,7 @@ def api_latest():
 @app.get("/api/now")
 def api_now():
     r = latest_raw()
+
     temp_out_c = f_to_c(to_float(r.get("tempf"), math.nan)) if r.get("tempf") is not None else None
     temp_in_c  = f_to_c(to_float(r.get("tempinf"), math.nan)) if r.get("tempinf") is not None else None
 
@@ -115,7 +125,7 @@ def api_now():
 
 @app.get("/api/series")
 def api_series(field: str = "tempf", hours: int = 24):
-    # jednoduchý timeseries z paměti (stačí pro graf)
+    # jednoduchý timeseries z paměti (fallback, kdybys to chtěl někdy použít)
     if hours < 1:
         hours = 1
     cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
@@ -126,7 +136,7 @@ def api_series(field: str = "tempf", hours: int = 24):
         if not ts:
             continue
         try:
-            t = datetime.fromisoformat(ts.replace("Z","+00:00"))
+            t = datetime.fromisoformat(ts.replace("Z", "+00:00"))
         except Exception:
             continue
         if t < cutoff:
@@ -139,7 +149,76 @@ def api_series(field: str = "tempf", hours: int = 24):
 
     return {"field": field, "hours": hours, "points": pts[-2000:]}
 
-# --- PWA files ---
+
+# ---------- daily averages for pills ----------
+def _iter_points_for_field(field: str):
+    out = []
+    for r in DATA:
+        ts = r.get("_ts")
+        if not ts:
+            continue
+        try:
+            t_utc = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        except Exception:
+            continue
+        t_local = t_utc.astimezone(TZ)
+        v = to_float(r.get(field))
+        if v is None:
+            continue
+        out.append((t_local.date(), v))
+    return out
+
+def _daily_avg_temp_out_c():
+    by_day = defaultdict(list)
+    for day, v_f in _iter_points_for_field("tempf"):
+        by_day[day].append(f_to_c(v_f))
+
+    series = []
+    for day in sorted(by_day.keys()):
+        vals = by_day[day]
+        if not vals:
+            continue
+        avg = sum(vals) / len(vals)
+        series.append({"date": day.isoformat(), "avg_c": round(avg, 1)})
+    return series
+
+@app.get("/api/daily")
+def api_daily(period: str = "week"):
+    """
+    period:
+      - yesterday
+      - daybefore
+      - week  (last 7 days incl. today if present)
+      - all   (all days in memory)
+    """
+    series = _daily_avg_temp_out_c()
+    if not series:
+        return {"period": period, "points": []}
+
+    today_local = datetime.now(timezone.utc).astimezone(TZ).date()
+
+    if period == "yesterday":
+        target = (today_local - timedelta(days=1)).isoformat()
+        pts = [p for p in series if p["date"] == target]
+        return {"period": period, "points": pts}
+
+    if period == "daybefore":
+        target = (today_local - timedelta(days=2)).isoformat()
+        pts = [p for p in series if p["date"] == target]
+        return {"period": period, "points": pts}
+
+    if period == "week":
+        start = today_local - timedelta(days=6)
+        pts = [p for p in series if start.isoformat() <= p["date"] <= today_local.isoformat()]
+        return {"period": period, "points": pts}
+
+    if period == "all":
+        return {"period": period, "points": series}
+
+    return {"period": period, "points": []}
+
+
+# ---------- PWA files ----------
 @app.get("/manifest.webmanifest")
 def manifest():
     return JSONResponse(
@@ -148,13 +227,11 @@ def manifest():
             "short_name": "Pocasi",
             "start_url": "/app",
             "display": "standalone",
-            "background_color": "#ffffff",
-            "theme_color": "#ffffff",
-            "icons": [
-                {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml"}
-            ]
+            "background_color": "#0b1020",
+            "theme_color": "#0b1020",
+            "icons": [{"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml"}],
         },
-        media_type="application/manifest+json"
+        media_type="application/manifest+json",
     )
 
 @app.get("/sw.js")
@@ -163,7 +240,7 @@ def sw():
 self.addEventListener('install', (e) => { self.skipWaiting(); });
 self.addEventListener('activate', (e) => { self.clients.claim(); });
 self.addEventListener('fetch', (e) => {
-  // Network-first for API, cache-first for static could be added later
+  // Network-first for API, simple SW for installability (keeps it robust).
 });
 """
     return Response(content=js, media_type="application/javascript")
@@ -183,6 +260,8 @@ def icon():
     </svg>"""
     return Response(content=svg, media_type="image/svg+xml")
 
+
+# ---------- UI ----------
 @app.get("/", response_class=HTMLResponse)
 def root():
     return """<html><body>
@@ -191,7 +270,6 @@ def root():
 
 @app.get("/app", response_class=HTMLResponse)
 def app_ui():
-    # Minimalistické, ale barevné UI + PWA install
     return """
 <!doctype html>
 <html lang="cs">
@@ -200,7 +278,7 @@ def app_ui():
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Pocasi Petrovice</title>
   <link rel="manifest" href="/manifest.webmanifest" />
-  <meta name="theme-color" content="#ffffff" />
+  <meta name="theme-color" content="#0b1020" />
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <style>
@@ -230,6 +308,20 @@ def app_ui():
     .v{margin-top:6px;font-size:18px;font-weight:800}
     .row{display:flex;gap:10px;flex-wrap:wrap}
     .pill{display:inline-flex;align-items:center;gap:8px;border:1px solid var(--stroke);border-radius:999px;padding:8px 10px;background:rgba(255,255,255,.05);color:var(--muted);font-size:12px}
+    .pillbtn{
+      cursor:pointer;
+      border:1px solid var(--stroke);
+      border-radius:999px;
+      padding:8px 10px;
+      background:rgba(255,255,255,.05);
+      color:var(--muted);
+      font-size:12px;
+    }
+    .pillbtn.active{
+      color:var(--text);
+      background:linear-gradient(135deg, rgba(255,106,0,.22), rgba(0,194,255,.18));
+      border-color:rgba(255,255,255,.22);
+    }
     canvas{width:100%;height:260px}
     @media (max-width:820px){ .grid{grid-template-columns:repeat(2,minmax(0,1fr));} .temp{font-size:56px;} }
   </style>
@@ -264,7 +356,15 @@ def app_ui():
     </div>
 
     <div class="hero" style="margin-top:12px">
-      <div class="k">Teplota venku – 24 hodin</div>
+      <div class="top" style="padding:0;margin:0;align-items:center">
+        <div class="k" style="margin:0">Denní průměr venkovní teploty</div>
+        <div class="row" style="gap:8px">
+          <button class="pillbtn" data-period="yesterday">Včera</button>
+          <button class="pillbtn" data-period="daybefore">Předevčírem</button>
+          <button class="pillbtn active" data-period="week">Týden</button>
+          <button class="pillbtn" data-period="all">Vše</button>
+        </div>
+      </div>
       <div style="margin-top:10px"><canvas id="chart"></canvas></div>
     </div>
   </div>
@@ -283,6 +383,7 @@ def app_ui():
   }
 
   let chart;
+  let period = "week";
 
   async function loadNow(){
     const r = await fetch('/api/now', {cache:'no-store'});
@@ -299,12 +400,16 @@ def app_ui():
     $('ts').textContent = dt ? ("Aktualizace: " + dt.toLocaleString('cs-CZ')) : "—";
   }
 
-  async function loadSeries(){
-    const r = await fetch('/api/series?field=tempf&hours=24', {cache:'no-store'});
+  async function loadDaily(){
+    const r = await fetch(`/api/daily?period=${encodeURIComponent(period)}`, {cache:'no-store'});
     const j = await r.json();
-    const pts = (j.points || []).map(p => ({ t: new Date(p.t), v: (p.v - 32)*5/9 })); // F -> C
-    const labels = pts.map(p => p.t.toLocaleTimeString('cs-CZ', {hour:'2-digit', minute:'2-digit'}));
-    const data = pts.map(p => Math.round(p.v*10)/10);
+    const pts = j.points || [];
+
+    const labels = pts.map(p => {
+      const d = new Date(p.date + "T00:00:00");
+      return d.toLocaleDateString("cs-CZ", { weekday: "short", day:"2-digit", month:"2-digit" });
+    });
+    const data = pts.map(p => p.avg_c);
 
     if(!chart){
       const ctx = document.getElementById('chart');
@@ -323,9 +428,18 @@ def app_ui():
   async function tick(){
     try{
       await loadNow();
-      await loadSeries();
+      await loadDaily();
     } catch(e) {}
   }
+
+  document.querySelectorAll(".pillbtn").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      document.querySelectorAll(".pillbtn").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      period = btn.getAttribute("data-period");
+      await loadDaily();
+    });
+  });
 
   tick();
   setInterval(tick, 30000);
