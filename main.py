@@ -13,12 +13,15 @@ app = FastAPI(title="Pocasi")
 DATA = []
 TZ = ZoneInfo("Europe/Prague")
 
-# Petrovice (okres Ústí nad Labem) – 50°47′21″N, 13°58′35″E
-# (viz Wikipedia). V případě potřeby uprav.
+# Petrovice (okres Ústí nad Labem) – 50°47′21″N, 13°58′35″E (přibližně)
 PETROVICE_LAT = 50.78917
 PETROVICE_LON = 13.97639
 
 SENSITIVE_KEYS = {"PASSKEY"}  # nikdy nezobrazovat / neukládat klíče
+
+# In-memory cache forecastů + log pro učení (date -> last seen forecast)
+_forecast_cache = {"ts": None, "data": None}
+_forecast_log_by_date = {}  # {"YYYY-MM-DD": {"tmax_c":..,"tmin_c":..,"rain_mm":..,"rain_prob":..,"seen_at":..}}
 
 
 # ---------- helpers ----------
@@ -46,9 +49,11 @@ def to_float(x, default=None):
         return default
 
 def store(d: dict):
+    # strip sensitive keys
     for k in list(d.keys()):
         if k in SENSITIVE_KEYS:
             d.pop(k, None)
+
     d["_ts"] = datetime.now(timezone.utc).isoformat()
     DATA.append(d)
     if len(DATA) > 50000:
@@ -56,6 +61,24 @@ def store(d: dict):
 
 def latest_raw():
     return DATA[-1] if DATA else {}
+
+def _parse_iso(ts: str):
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+def _today_local_date():
+    return datetime.now(timezone.utc).astimezone(TZ).date()
+
+def _now_local():
+    return datetime.now(timezone.utc).astimezone(TZ)
+
+def _round(x, nd=1):
+    try:
+        return round(float(x), nd)
+    except Exception:
+        return None
 
 
 # ---------- ingest endpoints ----------
@@ -130,16 +153,15 @@ def api_now():
     }
 
 
-# ---------- API: daily averages for pills ----------
+# ---------- daily averages for pills (station) ----------
 def _iter_points_for_field(field: str):
     out = []
     for r in DATA:
         ts = r.get("_ts")
         if not ts:
             continue
-        try:
-            t_utc = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-        except Exception:
+        t_utc = _parse_iso(ts)
+        if not t_utc:
             continue
         t_local = t_utc.astimezone(TZ)
         v = to_float(r.get(field))
@@ -164,11 +186,18 @@ def _daily_avg_temp_out_c():
 
 @app.get("/api/daily")
 def api_daily(period: str = "week"):
+    """
+    period:
+      - yesterday
+      - daybefore
+      - week  (last 7 days incl. today if present)
+      - all   (all days in memory)
+    """
     series = _daily_avg_temp_out_c()
     if not series:
         return {"period": period, "points": []}
 
-    today_local = datetime.now(timezone.utc).astimezone(TZ).date()
+    today_local = _today_local_date()
 
     if period == "yesterday":
         target = (today_local - timedelta(days=1)).isoformat()
@@ -191,11 +220,9 @@ def api_daily(period: str = "week"):
     return {"period": period, "points": []}
 
 
-# ---------- API: forecast (Open-Meteo, no key) ----------
-_forecast_cache = {"ts": None, "data": None}
-
+# ---------- forecast (Open-Meteo, no key) ----------
 def _fetch_open_meteo_daily():
-    # Cache for 30 minutes to be polite
+    # cache 30 minutes
     now = datetime.now(timezone.utc)
     if _forecast_cache["ts"] and _forecast_cache["data"]:
         age = (now - _forecast_cache["ts"]).total_seconds()
@@ -206,7 +233,7 @@ def _fetch_open_meteo_daily():
         "latitude": PETROVICE_LAT,
         "longitude": PETROVICE_LON,
         "timezone": "Europe/Prague",
-        "forecast_days": 8,
+        "forecast_days": 10,
         "daily": ",".join([
             "temperature_2m_max",
             "temperature_2m_min",
@@ -223,13 +250,36 @@ def _fetch_open_meteo_daily():
 
     _forecast_cache["ts"] = now
     _forecast_cache["data"] = j
+
+    # update in-memory forecast log for learning
+    try:
+        d = j.get("daily", {}) or {}
+        times = d.get("time", []) or []
+        tmax = d.get("temperature_2m_max", []) or []
+        tmin = d.get("temperature_2m_min", []) or []
+        psum = d.get("precipitation_sum", []) or []
+        pprob = d.get("precipitation_probability_max", []) or []
+        seen_at = now.isoformat()
+        n = min(len(times), len(tmax), len(tmin), len(psum), len(pprob))
+        for i in range(n):
+            day = str(times[i])
+            _forecast_log_by_date[day] = {
+                "tmax_c": float(tmax[i]),
+                "tmin_c": float(tmin[i]),
+                "rain_mm": float(psum[i]),
+                "rain_prob": int(pprob[i]),
+                "seen_at": seen_at,
+            }
+    except Exception:
+        pass
+
     return j
 
 @app.get("/api/forecast")
 def api_forecast():
     try:
         j = _fetch_open_meteo_daily()
-        d = j.get("daily", {})
+        d = j.get("daily", {}) or {}
         times = d.get("time", []) or []
         tmax = d.get("temperature_2m_max", []) or []
         tmin = d.get("temperature_2m_min", []) or []
@@ -239,7 +289,7 @@ def api_forecast():
         out = []
         for i in range(min(len(times), len(tmax), len(tmin), len(psum), len(pprob))):
             out.append({
-                "date": times[i],
+                "date": str(times[i]),
                 "tmax_c": round(float(tmax[i]), 1),
                 "tmin_c": round(float(tmin[i]), 1),
                 "rain_mm": round(float(psum[i]), 1),
@@ -255,10 +305,191 @@ def api_forecast():
             "days": out,
         }
     except Exception as e:
-        return JSONResponse(
-            {"error": "forecast_failed", "detail": str(e)},
-            status_code=503
-        )
+        return JSONResponse({"error": "forecast_failed", "detail": str(e)}, status_code=503)
+
+
+# ---------- learning utilities ----------
+def _observed_day_stats_temp_c(day_iso: str):
+    """
+    Return observed min/max/avg for outdoor temp (°C) for a given local date.
+    """
+    try:
+        day = datetime.fromisoformat(day_iso).date()
+    except Exception:
+        return None
+
+    vals = []
+    for r in DATA:
+        ts = r.get("_ts")
+        if not ts:
+            continue
+        t_utc = _parse_iso(ts)
+        if not t_utc:
+            continue
+        t_loc = t_utc.astimezone(TZ)
+        if t_loc.date() != day:
+            continue
+        vf = to_float(r.get("tempf"))
+        if vf is None:
+            continue
+        vals.append(f_to_c(vf))
+
+    if not vals:
+        return None
+
+    return {
+        "date": day_iso,
+        "min_c": round(min(vals), 1),
+        "max_c": round(max(vals), 1),
+        "avg_c": round(sum(vals) / len(vals), 1),
+        "n": len(vals),
+    }
+
+def _pressure_trend_hpa(hours: int = 3):
+    """
+    Pressure trend in hPa over last N hours, based on baromrelin (inHg).
+    Returns: delta_hpa (recent - older) or None
+    """
+    if hours < 1:
+        hours = 1
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=hours)
+
+    pts = []
+    for r in DATA:
+        ts = r.get("_ts")
+        if not ts:
+            continue
+        t = _parse_iso(ts)
+        if not t:
+            continue
+        if t < cutoff:
+            continue
+        inhg = to_float(r.get("baromrelin"))
+        if inhg is None:
+            continue
+        pts.append((t, inhg_to_hpa(inhg)))
+
+    if len(pts) < 2:
+        return None
+
+    pts.sort(key=lambda x: x[0])
+    older = pts[0][1]
+    recent = pts[-1][1]
+    return round(recent - older, 2)
+
+def _learn_bias_from_history(max_days: int = 10):
+    """
+    Learn simple bias (obs - forecast) for tmax and tmin over recent days
+    where we have:
+      - observed daily stats from station
+      - a saved forecast for that date in _forecast_log_by_date
+    """
+    today = _today_local_date()
+    candidates = []
+    for k in _forecast_log_by_date.keys():
+        try:
+            d = datetime.fromisoformat(k).date()
+        except Exception:
+            continue
+        if d >= today:
+            continue  # only past days
+        candidates.append(d)
+
+    candidates = sorted(set(candidates), reverse=True)[:max_days]
+
+    bmax = []
+    bmin = []
+    used = []
+    for d in candidates:
+        day_iso = d.isoformat()
+        obs = _observed_day_stats_temp_c(day_iso)
+        fc = _forecast_log_by_date.get(day_iso)
+        if not obs or not fc:
+            continue
+        # use observed min/max vs forecast min/max
+        bmax.append(obs["max_c"] - float(fc["tmax_c"]))
+        bmin.append(obs["min_c"] - float(fc["tmin_c"]))
+        used.append(day_iso)
+
+    bias = {
+        "bias_tmax_c": round(sum(bmax) / len(bmax), 2) if bmax else 0.0,
+        "bias_tmin_c": round(sum(bmin) / len(bmin), 2) if bmin else 0.0,
+        "days_used": used[-5:],  # show up to last 5 used
+        "n": len(used),
+    }
+    return bias
+
+
+# ---------- my forecast: corrected forecast ----------
+@app.get("/api/my_forecast")
+def api_my_forecast():
+    """
+    My forecast = base forecast + learned bias correction + pressure-trend heuristic.
+    Returns daily tmin/tmax and rain (prob + mm) with explanations.
+    """
+    base = api_forecast()
+    if isinstance(base, JSONResponse):
+        return base
+
+    days = base.get("days", []) or []
+    bias = _learn_bias_from_history(max_days=14)
+
+    # Pressure trend heuristic:
+    # - falling pressure in last 3h => increase rain_prob, slight cool-down
+    # - rising pressure => decrease rain_prob
+    dP = _pressure_trend_hpa(hours=3)  # hPa
+    rain_adj = 0
+    temp_adj = 0.0
+    if dP is not None:
+        if dP <= -2.0:
+            rain_adj = 15
+            temp_adj = -0.3
+        elif dP <= -1.0:
+            rain_adj = 8
+            temp_adj = -0.2
+        elif dP >= 2.0:
+            rain_adj = -10
+            temp_adj = +0.2
+        elif dP >= 1.0:
+            rain_adj = -5
+            temp_adj = +0.1
+
+    out = []
+    for d in days:
+        tmax = float(d["tmax_c"]) + bias["bias_tmax_c"] + temp_adj
+        tmin = float(d["tmin_c"]) + bias["bias_tmin_c"] + temp_adj
+
+        rp = int(d["rain_prob"]) + rain_adj
+        rp = max(0, min(100, rp))
+
+        out.append({
+            "date": d["date"],
+            "tmax_c": round(tmax, 1),
+            "tmin_c": round(tmin, 1),
+            "rain_mm": float(d["rain_mm"]),
+            "rain_prob": rp,
+            "explain": {
+                "learned_bias_tmax_c": bias["bias_tmax_c"],
+                "learned_bias_tmin_c": bias["bias_tmin_c"],
+                "pressure_trend_hpa_3h": dP,
+                "pressure_based_rain_prob_adj": rain_adj,
+                "pressure_based_temp_adj_c": round(temp_adj, 2),
+                "learn_days_used": bias["days_used"],
+                "learn_n": bias["n"],
+            }
+        })
+
+    return {
+        "place": base.get("place"),
+        "lat": base.get("lat"),
+        "lon": base.get("lon"),
+        "source": "open-meteo + local correction",
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "days": out,
+        "learning": bias,
+        "pressure_trend_hpa_3h": dP,
+    }
 
 
 # ---------- PWA ----------
@@ -343,7 +574,7 @@ def app_ui():
       color:var(--text);
       font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial;
     }
-    .wrap{max-width:980px;margin:0 auto;padding:18px 18px 92px;}
+    .wrap{max-width:980px;margin:0 auto;padding:18px 18px 102px;}
     .top{display:flex;justify-content:space-between;align-items:flex-end;gap:12px;flex-wrap:wrap}
     h1{margin:0;font-size:20px;letter-spacing:.2px}
     .sub{margin-top:6px;color:var(--muted);font-size:12px}
@@ -399,8 +630,7 @@ def app_ui():
       z-index:99;
     }
     .tab{
-      flex:1;
-      max-width:520px;
+      width:min(760px, 100%);
       display:flex;gap:10px;
       background:rgba(255,255,255,.06);
       border:1px solid rgba(255,255,255,.10);
@@ -415,7 +645,7 @@ def app_ui():
       padding:10px 12px;
       background:transparent;
       color:var(--muted);
-      font-weight:800;
+      font-weight:850;
       font-size:13px;
     }
     .tabbtn.active{
@@ -472,9 +702,18 @@ def app_ui():
     <!-- PAGE: FORECAST -->
     <section id="page-forecast" style="display:none">
       <div class="hero">
-        <div class="k">Předpověď (teplota + déšť)</div>
+        <div class="k">Předpověď (teplota + srážky)</div>
         <div class="hint" id="fmeta">—</div>
         <div class="forecast" id="forecastList"></div>
+      </div>
+    </section>
+
+    <!-- PAGE: MY FORECAST -->
+    <section id="page-myforecast" style="display:none">
+      <div class="hero">
+        <div class="k">Moje předpověď (učená korekce pro Petrovice)</div>
+        <div class="hint" id="mfmeta">—</div>
+        <div class="forecast" id="myForecastList"></div>
       </div>
     </section>
   </div>
@@ -484,6 +723,7 @@ def app_ui():
     <div class="tab">
       <button class="tabbtn active" id="btnStation">Meteostanice</button>
       <button class="tabbtn" id="btnForecast">Předpověď</button>
+      <button class="tabbtn" id="btnMyForecast">Moje předpověď</button>
     </div>
   </div>
 
@@ -506,27 +746,38 @@ def app_ui():
   function showPage(which){
     const station = $("page-station");
     const forecast = $("page-forecast");
+    const myfc = $("page-myforecast");
+
     const b1 = $("btnStation");
     const b2 = $("btnForecast");
+    const b3 = $("btnMyForecast");
+
+    station.style.display = "none";
+    forecast.style.display = "none";
+    myfc.style.display = "none";
+
+    b1.classList.remove("active");
+    b2.classList.remove("active");
+    b3.classList.remove("active");
 
     if(which === "forecast"){
-      station.style.display = "none";
       forecast.style.display = "block";
-      b1.classList.remove("active");
       b2.classList.add("active");
       loadForecast();
+    } else if(which === "myforecast"){
+      myfc.style.display = "block";
+      b3.classList.add("active");
+      loadMyForecast();
     } else {
-      forecast.style.display = "none";
       station.style.display = "block";
-      b2.classList.remove("active");
       b1.classList.add("active");
-      // refresh station view
       tick();
     }
   }
 
   $("btnStation").addEventListener("click", () => showPage("station"));
   $("btnForecast").addEventListener("click", () => showPage("forecast"));
+  $("btnMyForecast").addEventListener("click", () => showPage("myforecast"));
 
   async function loadNow(){
     const r = await fetch('/api/now', {cache:'no-store'});
@@ -586,6 +837,54 @@ def app_ui():
     }
 
     meta.textContent = `Zdroj: ${j.source} · aktualizace: ${new Date(j.updated_at).toLocaleString('cs-CZ')}`;
+
+    (j.days || []).forEach(d => {
+      const row = document.createElement("div");
+      row.className = "card";
+
+      const date = new Date(d.date + "T00:00:00");
+      const label = date.toLocaleDateString("cs-CZ", { weekday:"long", day:"2-digit", month:"2-digit" });
+
+      const left = document.createElement("div");
+      left.innerHTML = `<div class="date">${label}</div><div class="k">min ${round(d.tmin_c,1)} °C · max ${round(d.tmax_c,1)} °C</div>`;
+
+      const right = document.createElement("div");
+      const rainTxt = (d.rain_mm > 0) ? `${round(d.rain_mm,1)} mm` : "0 mm";
+      right.innerHTML = `<div class="v">${rainTxt}</div><div class="k">pravděp. srážek ${d.rain_prob}%</div>`;
+
+      const line = document.createElement("div");
+      line.className = "frow";
+      line.appendChild(left);
+      line.appendChild(right);
+
+      row.appendChild(line);
+      list.appendChild(row);
+    });
+  }
+
+  async function loadMyForecast(){
+    const list = $("myForecastList");
+    const meta = $("mfmeta");
+    list.innerHTML = "";
+
+    const r = await fetch('/api/my_forecast', {cache:'no-store'});
+    const j = await r.json();
+
+    if(j.error){
+      meta.textContent = "Moje předpověď se nepodařila načíst.";
+      const div = document.createElement("div");
+      div.className = "hint";
+      div.textContent = j.detail || "—";
+      list.appendChild(div);
+      return;
+    }
+
+    const learn = j.learning || {};
+    const dp = j.pressure_trend_hpa_3h;
+    const dpTxt = (dp === null || dp === undefined) ? "trend tlaku: —" : `trend tlaku 3h: ${dp} hPa`;
+
+    meta.textContent =
+      `Korekce: bias Tmax ${learn.bias_tmax_c ?? 0}°C, Tmin ${learn.bias_tmin_c ?? 0}°C · učeno z ${learn.n ?? 0} dnů · ${dpTxt}`;
 
     (j.days || []).forEach(d => {
       const row = document.createElement("div");
