@@ -4,11 +4,19 @@ from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from collections import defaultdict
 import math
+import json
+import urllib.request
+import urllib.parse
 
 app = FastAPI(title="Pocasi")
 
 DATA = []
 TZ = ZoneInfo("Europe/Prague")
+
+# Petrovice (okres Ústí nad Labem) – 50°47′21″N, 13°58′35″E
+# (viz Wikipedia). V případě potřeby uprav.
+PETROVICE_LAT = 50.78917
+PETROVICE_LON = 13.97639
 
 SENSITIVE_KEYS = {"PASSKEY"}  # nikdy nezobrazovat / neukládat klíče
 
@@ -38,11 +46,9 @@ def to_float(x, default=None):
         return default
 
 def store(d: dict):
-    # strip sensitive keys
     for k in list(d.keys()):
         if k in SENSITIVE_KEYS:
             d.pop(k, None)
-
     d["_ts"] = datetime.now(timezone.utc).isoformat()
     DATA.append(d)
     if len(DATA) > 50000:
@@ -63,7 +69,7 @@ async def wu_get(request: Request):
     store(dict(request.query_params))
     return {"success": 1}
 
-# Wunderground endpoint (POST) – některé FW
+# Wunderground endpoint (POST)
 @app.post("/weatherstation/updateweatherstation.php")
 async def wu_post(request: Request):
     try:
@@ -85,7 +91,7 @@ async def ecowitt_b(request: Request):
     return {"ok": True}
 
 
-# ---------- API ----------
+# ---------- API: station now ----------
 @app.get("/api/latest")
 def api_latest():
     return latest_raw()
@@ -123,34 +129,8 @@ def api_now():
         "interval_s": to_float(r.get("interval")),
     }
 
-@app.get("/api/series")
-def api_series(field: str = "tempf", hours: int = 24):
-    # jednoduchý timeseries z paměti (fallback, kdybys to chtěl někdy použít)
-    if hours < 1:
-        hours = 1
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
 
-    pts = []
-    for r in DATA:
-        ts = r.get("_ts")
-        if not ts:
-            continue
-        try:
-            t = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-        except Exception:
-            continue
-        if t < cutoff:
-            continue
-        v = r.get(field)
-        fv = to_float(v)
-        if fv is None:
-            continue
-        pts.append({"t": ts, "v": fv})
-
-    return {"field": field, "hours": hours, "points": pts[-2000:]}
-
-
-# ---------- daily averages for pills ----------
+# ---------- API: daily averages for pills ----------
 def _iter_points_for_field(field: str):
     out = []
     for r in DATA:
@@ -184,13 +164,6 @@ def _daily_avg_temp_out_c():
 
 @app.get("/api/daily")
 def api_daily(period: str = "week"):
-    """
-    period:
-      - yesterday
-      - daybefore
-      - week  (last 7 days incl. today if present)
-      - all   (all days in memory)
-    """
     series = _daily_avg_temp_out_c()
     if not series:
         return {"period": period, "points": []}
@@ -218,7 +191,77 @@ def api_daily(period: str = "week"):
     return {"period": period, "points": []}
 
 
-# ---------- PWA files ----------
+# ---------- API: forecast (Open-Meteo, no key) ----------
+_forecast_cache = {"ts": None, "data": None}
+
+def _fetch_open_meteo_daily():
+    # Cache for 30 minutes to be polite
+    now = datetime.now(timezone.utc)
+    if _forecast_cache["ts"] and _forecast_cache["data"]:
+        age = (now - _forecast_cache["ts"]).total_seconds()
+        if age < 1800:
+            return _forecast_cache["data"]
+
+    params = {
+        "latitude": PETROVICE_LAT,
+        "longitude": PETROVICE_LON,
+        "timezone": "Europe/Prague",
+        "forecast_days": 8,
+        "daily": ",".join([
+            "temperature_2m_max",
+            "temperature_2m_min",
+            "precipitation_sum",
+            "precipitation_probability_max"
+        ]),
+    }
+    url = "https://api.open-meteo.com/v1/forecast?" + urllib.parse.urlencode(params)
+
+    req = urllib.request.Request(url, headers={"User-Agent": "pocasi-petrovice/1.0"})
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        body = resp.read().decode("utf-8")
+        j = json.loads(body)
+
+    _forecast_cache["ts"] = now
+    _forecast_cache["data"] = j
+    return j
+
+@app.get("/api/forecast")
+def api_forecast():
+    try:
+        j = _fetch_open_meteo_daily()
+        d = j.get("daily", {})
+        times = d.get("time", []) or []
+        tmax = d.get("temperature_2m_max", []) or []
+        tmin = d.get("temperature_2m_min", []) or []
+        psum = d.get("precipitation_sum", []) or []
+        pprob = d.get("precipitation_probability_max", []) or []
+
+        out = []
+        for i in range(min(len(times), len(tmax), len(tmin), len(psum), len(pprob))):
+            out.append({
+                "date": times[i],
+                "tmax_c": round(float(tmax[i]), 1),
+                "tmin_c": round(float(tmin[i]), 1),
+                "rain_mm": round(float(psum[i]), 1),
+                "rain_prob": int(pprob[i]),
+            })
+
+        return {
+            "place": "Petrovice (Ústecký kraj)",
+            "lat": PETROVICE_LAT,
+            "lon": PETROVICE_LON,
+            "source": "open-meteo",
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "days": out,
+        }
+    except Exception as e:
+        return JSONResponse(
+            {"error": "forecast_failed", "detail": str(e)},
+            status_code=503
+        )
+
+
+# ---------- PWA ----------
 @app.get("/manifest.webmanifest")
 def manifest():
     return JSONResponse(
@@ -240,7 +283,7 @@ def sw():
 self.addEventListener('install', (e) => { self.skipWaiting(); });
 self.addEventListener('activate', (e) => { self.clients.claim(); });
 self.addEventListener('fetch', (e) => {
-  // Network-first for API, simple SW for installability (keeps it robust).
+  // Minimal SW – keeps PWA installable & robust.
 });
 """
     return Response(content=js, media_type="application/javascript")
@@ -288,24 +331,34 @@ def app_ui():
       --stroke:rgba(255,255,255,.12);
       --text:#eaf0ff;
       --muted:rgba(234,240,255,.72);
+      --accent1: rgba(255,106,0,.22);
+      --accent2: rgba(0,194,255,.18);
     }
-    body{margin:0;background:radial-gradient(1200px 800px at 20% 10%, rgba(0,194,255,.18), transparent 60%),
-                     radial-gradient(900px 700px at 80% 20%, rgba(255,106,0,.18), transparent 55%),
-                     var(--bg);
-         color:var(--text); font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial; }
-    .wrap{max-width:980px;margin:0 auto;padding:22px;}
+    body{
+      margin:0;
+      background:
+        radial-gradient(1200px 800px at 20% 10%, rgba(0,194,255,.18), transparent 60%),
+        radial-gradient(900px 700px at 80% 20%, rgba(255,106,0,.18), transparent 55%),
+        var(--bg);
+      color:var(--text);
+      font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial;
+    }
+    .wrap{max-width:980px;margin:0 auto;padding:18px 18px 92px;}
     .top{display:flex;justify-content:space-between;align-items:flex-end;gap:12px;flex-wrap:wrap}
     h1{margin:0;font-size:20px;letter-spacing:.2px}
     .sub{margin-top:6px;color:var(--muted);font-size:12px}
+
     .hero{margin-top:14px;border:1px solid var(--stroke);border-radius:18px;padding:18px;background:var(--card)}
     .heroRow{display:flex;align-items:baseline;justify-content:space-between;gap:16px;flex-wrap:wrap}
     .temp{font-size:64px;font-weight:850;letter-spacing:-1px}
     .unit{font-size:18px;color:var(--muted);font-weight:700;margin-left:6px}
     .mini{color:var(--muted);font-size:13px;margin-top:8px}
+
     .grid{margin-top:12px;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
     .card{border:1px solid var(--stroke);border-radius:16px;padding:12px;background:var(--card)}
     .k{font-size:11px;color:var(--muted)}
     .v{margin-top:6px;font-size:18px;font-weight:800}
+
     .row{display:flex;gap:10px;flex-wrap:wrap}
     .pill{display:inline-flex;align-items:center;gap:8px;border:1px solid var(--stroke);border-radius:999px;padding:8px 10px;background:rgba(255,255,255,.05);color:var(--muted);font-size:12px}
     .pillbtn{
@@ -319,11 +372,57 @@ def app_ui():
     }
     .pillbtn.active{
       color:var(--text);
-      background:linear-gradient(135deg, rgba(255,106,0,.22), rgba(0,194,255,.18));
+      background:linear-gradient(135deg, var(--accent1), var(--accent2));
       border-color:rgba(255,255,255,.22);
     }
+
     canvas{width:100%;height:260px}
-    @media (max-width:820px){ .grid{grid-template-columns:repeat(2,minmax(0,1fr));} .temp{font-size:56px;} }
+    @media (max-width:820px){
+      .grid{grid-template-columns:repeat(2,minmax(0,1fr));}
+      .temp{font-size:56px;}
+    }
+
+    /* Forecast list */
+    .forecast{display:grid;gap:10px;margin-top:12px}
+    .frow{display:flex;align-items:center;justify-content:space-between;gap:10px}
+    .date{font-weight:800}
+    .hint{color:var(--muted);font-size:12px;margin-top:10px}
+
+    /* Bottom nav */
+    .bottom{
+      position:fixed;left:0;right:0;bottom:0;
+      background:rgba(10,15,30,.86);
+      backdrop-filter: blur(10px);
+      border-top:1px solid rgba(255,255,255,.10);
+      padding:10px 12px;
+      display:flex;justify-content:center;gap:10px;
+      z-index:99;
+    }
+    .tab{
+      flex:1;
+      max-width:520px;
+      display:flex;gap:10px;
+      background:rgba(255,255,255,.06);
+      border:1px solid rgba(255,255,255,.10);
+      border-radius:16px;
+      padding:8px;
+    }
+    .tabbtn{
+      flex:1;
+      cursor:pointer;
+      border:1px solid transparent;
+      border-radius:12px;
+      padding:10px 12px;
+      background:transparent;
+      color:var(--muted);
+      font-weight:800;
+      font-size:13px;
+    }
+    .tabbtn.active{
+      color:var(--text);
+      border-color:rgba(255,255,255,.18);
+      background:linear-gradient(135deg, rgba(255,106,0,.18), rgba(0,194,255,.14));
+    }
   </style>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 </head>
@@ -335,37 +434,56 @@ def app_ui():
         <div class="sub" id="ts">—</div>
       </div>
       <div class="row">
-        <span class="pill">🌡️ Teplota jako hlavní</span>
-        <span class="pill" id="installHint">📲 Přidat na plochu: Sdílet → Přidat na plochu</span>
+        <span class="pill">📲 Přidat na plochu: Sdílet → Přidat na plochu</span>
       </div>
     </div>
 
-    <div class="hero">
-      <div class="heroRow">
-        <div>
-          <div class="temp"><span id="tOut">—</span><span class="unit">°C</span></div>
-          <div class="mini">Uvnitř: <b id="tIn">—</b> °C</div>
-        </div>
-        <div class="grid" style="min-width:320px;flex:1">
-          <div class="card"><div class="k">Vlhkost venku</div><div class="v"><span id="hOut">—</span> %</div></div>
-          <div class="card"><div class="k">Tlak</div><div class="v"><span id="p">—</span> hPa</div></div>
-          <div class="card"><div class="k">Vítr</div><div class="v"><span id="w">—</span> m/s <span style="color:var(--muted);font-weight:700" id="wd">—</span></div></div>
-          <div class="card"><div class="k">Srážky dnes</div><div class="v"><span id="r">—</span> mm</div></div>
+    <!-- PAGE: STATION -->
+    <section id="page-station">
+      <div class="hero">
+        <div class="heroRow">
+          <div>
+            <div class="temp"><span id="tOut">—</span><span class="unit">°C</span></div>
+            <div class="mini">Uvnitř: <b id="tIn">—</b> °C</div>
+          </div>
+          <div class="grid" style="min-width:320px;flex:1">
+            <div class="card"><div class="k">Vlhkost venku</div><div class="v"><span id="hOut">—</span> %</div></div>
+            <div class="card"><div class="k">Tlak</div><div class="v"><span id="p">—</span> hPa</div></div>
+            <div class="card"><div class="k">Vítr</div><div class="v"><span id="w">—</span> m/s <span style="color:var(--muted);font-weight:700" id="wd">—</span></div></div>
+            <div class="card"><div class="k">Srážky dnes</div><div class="v"><span id="r">—</span> mm</div></div>
+          </div>
         </div>
       </div>
-    </div>
 
-    <div class="hero" style="margin-top:12px">
-      <div class="top" style="padding:0;margin:0;align-items:center">
-        <div class="k" style="margin:0">Denní průměr venkovní teploty</div>
-        <div class="row" style="gap:8px">
-          <button class="pillbtn" data-period="yesterday">Včera</button>
-          <button class="pillbtn" data-period="daybefore">Předevčírem</button>
-          <button class="pillbtn active" data-period="week">Týden</button>
-          <button class="pillbtn" data-period="all">Vše</button>
+      <div class="hero" style="margin-top:12px">
+        <div class="top" style="padding:0;margin:0;align-items:center">
+          <div class="k" style="margin:0">Denní průměr venkovní teploty</div>
+          <div class="row" style="gap:8px">
+            <button class="pillbtn" data-period="yesterday">Včera</button>
+            <button class="pillbtn" data-period="daybefore">Předevčírem</button>
+            <button class="pillbtn active" data-period="week">Týden</button>
+            <button class="pillbtn" data-period="all">Vše</button>
+          </div>
         </div>
+        <div style="margin-top:10px"><canvas id="chart"></canvas></div>
       </div>
-      <div style="margin-top:10px"><canvas id="chart"></canvas></div>
+    </section>
+
+    <!-- PAGE: FORECAST -->
+    <section id="page-forecast" style="display:none">
+      <div class="hero">
+        <div class="k">Předpověď (teplota + déšť)</div>
+        <div class="hint" id="fmeta">—</div>
+        <div class="forecast" id="forecastList"></div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Bottom menu -->
+  <div class="bottom">
+    <div class="tab">
+      <button class="tabbtn active" id="btnStation">Meteostanice</button>
+      <button class="tabbtn" id="btnForecast">Předpověď</button>
     </div>
   </div>
 
@@ -384,6 +502,31 @@ def app_ui():
 
   let chart;
   let period = "week";
+
+  function showPage(which){
+    const station = $("page-station");
+    const forecast = $("page-forecast");
+    const b1 = $("btnStation");
+    const b2 = $("btnForecast");
+
+    if(which === "forecast"){
+      station.style.display = "none";
+      forecast.style.display = "block";
+      b1.classList.remove("active");
+      b2.classList.add("active");
+      loadForecast();
+    } else {
+      forecast.style.display = "none";
+      station.style.display = "block";
+      b2.classList.remove("active");
+      b1.classList.add("active");
+      // refresh station view
+      tick();
+    }
+  }
+
+  $("btnStation").addEventListener("click", () => showPage("station"));
+  $("btnForecast").addEventListener("click", () => showPage("forecast"));
 
   async function loadNow(){
     const r = await fetch('/api/now', {cache:'no-store'});
@@ -425,6 +568,49 @@ def app_ui():
     }
   }
 
+  async function loadForecast(){
+    const list = $("forecastList");
+    const meta = $("fmeta");
+    list.innerHTML = "";
+
+    const r = await fetch('/api/forecast', {cache:'no-store'});
+    const j = await r.json();
+
+    if(j.error){
+      meta.textContent = "Předpověď se nepodařila načíst.";
+      const div = document.createElement("div");
+      div.className = "hint";
+      div.textContent = j.detail || "—";
+      list.appendChild(div);
+      return;
+    }
+
+    meta.textContent = `Zdroj: ${j.source} · aktualizace: ${new Date(j.updated_at).toLocaleString('cs-CZ')}`;
+
+    (j.days || []).forEach(d => {
+      const row = document.createElement("div");
+      row.className = "card";
+
+      const date = new Date(d.date + "T00:00:00");
+      const label = date.toLocaleDateString("cs-CZ", { weekday:"long", day:"2-digit", month:"2-digit" });
+
+      const left = document.createElement("div");
+      left.innerHTML = `<div class="date">${label}</div><div class="k">min ${round(d.tmin_c,1)} °C · max ${round(d.tmax_c,1)} °C</div>`;
+
+      const right = document.createElement("div");
+      const rainTxt = (d.rain_mm > 0) ? `${round(d.rain_mm,1)} mm` : "0 mm";
+      right.innerHTML = `<div class="v">${rainTxt}</div><div class="k">pravděp. srážek ${d.rain_prob}%</div>`;
+
+      const line = document.createElement("div");
+      line.className = "frow";
+      line.appendChild(left);
+      line.appendChild(right);
+
+      row.appendChild(line);
+      list.appendChild(row);
+    });
+  }
+
   async function tick(){
     try{
       await loadNow();
@@ -441,8 +627,12 @@ def app_ui():
     });
   });
 
+  // initial
   tick();
-  setInterval(tick, 30000);
+  setInterval(() => {
+    // update only if on station page
+    if ($("page-station").style.display !== "none") tick();
+  }, 30000);
 </script>
 </body>
 </html>
