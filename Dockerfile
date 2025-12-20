@@ -1,10 +1,12 @@
-FROM python:3.11-slim
+app = "pocasi"
+primary_region = "fra"
 
-WORKDIR /app
+[build]
+  dockerfile = "Dockerfile"
 
-RUN pip install --no-cache-dir fastapi uvicorn python-multipart
-
-COPY main.py /app/main.py
-
-EXPOSE 8080
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8080"]
+[http_service]
+  internal_port = 8080
+  force_https = false
+  auto_start_machines = true
+  auto_stop_machines = true
+  min_machines_running = 0
